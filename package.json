@@ -1,0 +1,6 @@
+{
+  "dependencies": {
+    "@fortawesome/react-fontawesome": "^3.1.0",
+    "react-drag-drop-files": "^3.1.0"
+  }
+}

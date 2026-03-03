@@ -1,0 +1,21 @@
+# node
+node_modules/
+Frontend/node_modules/
+Frontend/dist/
+Frontend/dist-ssr/
+
+# secrets
+.env
+.env.*
+keys
+keys.*
+
+# python
+.venv/
+__pycache__/
+*.pyc
+Backend/database.db
+Backend/data/uploads/
+
+.DS_Store
+.idea/
