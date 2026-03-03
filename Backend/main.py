@@ -1,4 +1,4 @@
-from fastapi import FastAPI, UploadFile, File, Depends, HTTPException
+from fastapi import FastAPI, UploadFile, File, Depends, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from sqlalchemy import create_engine
@@ -6,15 +6,12 @@ from sqlalchemy.orm import sessionmaker, Session
 from datetime import datetime
 from pathlib import Path
 import shutil
+import json
+
 from cv_parser import extract_text, anonymize_text
-from ranker import score_texts
 from models import Base, Document, Job
 from search_orchestrator import run_smart_job_search
-from schemas import TailorJobRequest
 from tailor_agent import tailor_resume
-import json
-from fastapi import Request
-
 DATABASE_URL = "sqlite:///./database.db"
 
 engine = create_engine(
@@ -251,92 +248,45 @@ def parse_cv(db: Session = Depends(get_db)):
         "anonymized_preview": safe_text
     }
 
-
-
 @app.post("/cv/search_jobs")
-def search_jobs_from_latest_cv(db: Session = Depends(get_db)):
-    """ process : parse+anonymize (if needed) -> agent strategies -> serp search -> dedupe -> returns jobs """
+def search_jobs_from_latest_cv(top_k: int = 10, db: Session = Depends(get_db)):
+    """
+    Runs: strategy agent -> job search -> ranking -> returns Top-K jobs.
+    """
     cv = db.query(Document).order_by(Document.date_added.desc()).first()
     if not cv:
         raise HTTPException(status_code=404, detail="No CV found")
 
-    # ensure we have anonymized text
+    # ensure we have anonymized text (force parse if needed)
     if not cv.anonymized_text:
-        # use your existing parse flow logic
-        parse_cv(db=db)
+        path = Path(cv.file_path)
+        if not path.exists():
+            raise HTTPException(status_code=404, detail="File not found on disk")
+
+        raw_text = extract_text(str(path))
+        if not raw_text:
+            raise HTTPException(status_code=400, detail="Could not extract text from file")
+
+        safe_text = anonymize_text(raw_text, filename=cv.filename)
+        cv.parsed_text = raw_text
+        cv.anonymized_text = safe_text
+        db.commit()
         db.refresh(cv)
 
-    if not cv.anonymized_text:
-        raise HTTPException(status_code=400, detail="CV is missing anonymized text")
+    # run the pipeline (pass top_k through)
+    result = run_smart_job_search(cv.anonymized_text, top_k=top_k)
 
-    # run orchestrator with your existing functions
-    jobs = run_smart_job_search(cv.anonymized_text)
-
-    # return as list of pydantic objects (FastAPI will serialize)
-    return jobs
-
-
-def _improvement_pct(before: float, after: float) -> float:
-    """
-    percent change relative to 'before'
-    clamp a bit so it stays sane in UI
-    """
-    eps = 1e-6
-    base = before if abs(before) > eps else eps
-    pct = ((after - before) / base) * 100.0
-
-    # clamp
-    if pct > 200:
-        pct = 200
-    if pct < -200:
-        pct = -200
-
-    return float(pct)
-
-
-@app.post("/cv/tailor")
-def tailor_endpoint(role: str, company: str = "", description: str = "", db: Session = Depends(get_db)):
-    """ tailor CV to a specific job + return improvement score """
-    cv = db.query(Document).order_by(Document.date_added.desc()).first()
-    if not cv or not cv.anonymized_text:
-        raise HTTPException(status_code=404, detail="No anonymized CV found. Run /cv/parse first.")
-
-    if not role:
-        raise HTTPException(status_code=400, detail="Missing role")
-
-    cv_text = cv.anonymized_text
-
-    # first step: score before
-    job_text = f"TITLE: {role}\nCOMPANY: {company}\nDESC: {description}".strip()
-    before = score_texts(cv_text, job_text)
-
-    # second step: ask agent for tailoring
-    data = tailor_cv(
-        cv_text=cv_text,
-        job_title=role,
-        job_company=company,
-        job_desc=description,
-    )
-
-    # third step: score after (CV + additions)
-    additions = (data.get("tailor_additions") or "").strip()
-    if additions:
-        cv_after = f"{cv_text}\n\nTAILOR ADDITIONS:\n{additions}".strip()
-    else:
-        # fallback: build something from summary+keywords
-        kw = ", ".join(data.get("keywords") or [])
-        sl = data.get("summary_line") or ""
-        cv_after = f"{cv_text}\n\nTAILOR ADDITIONS:\n{sl}\nKEYWORDS: {kw}".strip()
-
-    after = score_texts(cv_after, job_text)
+    # allow both return styles:
+    # 1) list[JobPosting]
+    # 2) (jobs, meta)
+    meta = None
+    jobs = result
+    if isinstance(result, tuple) and len(result) == 2:
+        jobs, meta = result
 
     return {
-        "summary_line": data.get("summary_line", ""),
-        "cv_edits": data.get("cv_edits", []),
-        "keywords": data.get("keywords", []),
-        "similarity_before": float(before),
-        "similarity_after": float(after),
-        "improvement_pct": _improvement_pct(before, after),
+        "jobs": [j.model_dump() for j in (jobs or [])],
+        "meta": meta
     }
 
 @app.post("/cv/tailor_for_job")
